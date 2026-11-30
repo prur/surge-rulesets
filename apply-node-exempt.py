@@ -39,10 +39,11 @@ DEFAULT_HOSTS = [
     "gcp-tw-node",
     "gcp-sg-node",
     "gcp-jp-node",
+    "aaitr-jp",
 ]
 
 REMOTE = r'''
-import json, os, shutil, sys, time
+import json, os, shutil, subprocess, sys, tempfile, time
 mode, cfg, rule_json = sys.argv[1], sys.argv[2], sys.argv[3]
 canonical = json.loads(rule_json)
 try:
@@ -50,7 +51,75 @@ try:
 except FileNotFoundError:
     print("NO_CONFIG"); sys.exit(0)
 rules = c.get("route", {}).get("rules", [])
+
+def rs_list(v):
+    if isinstance(v, list):
+        return v
+    return [v] if isinstance(v, str) else []
+
+def find_logical_geosite(rule_list):
+    for i, r in enumerate(rule_list):
+        if r.get("type") == "logical" and r.get("mode") == "and" and r.get("action") == "reject":
+            subs = r.get("rules", [])
+            has_cn = any("geosite-cn" in rs_list(sr.get("rule_set")) and not sr.get("invert") for sr in subs)
+            if has_cn:
+                inv_tags = []
+                for sr in subs:
+                    if sr.get("invert"):
+                        inv_tags.extend(rs_list(sr.get("rule_set")))
+                return i, inv_tags
+    return None, []
+
 geosite_idx = next((i for i, r in enumerate(rules) if r.get("rule_set") == "geosite-cn"), None)
+logical_idx, route_pre_tags = find_logical_geosite(rules)
+
+if geosite_idx is None and logical_idx is not None:
+    # resip-carpool-ops 等托管节点：route/dns 使用 logical (!pre-allow && geosite-cn) + 离线 .srs，
+    # 绝不直接裸改 config.json（会破坏 9 阶段防 DNS-Rebinding 顺序、expected.json 基线与 AIDE）。
+    dns_rules = c.get("dns", {}).get("rules", [])
+    dns_has_flat_cn = any("geosite-cn" in rs_list(r.get("rule_set")) and r.get("action") == "reject" for r in dns_rules)
+    dns_log_idx, dns_pre_tags = find_logical_geosite(dns_rules)
+    if dns_has_flat_cn:
+        effective_tags = []
+    elif dns_log_idx is not None:
+        effective_tags = [t for t in route_pre_tags if t in set(dns_pre_tags)]
+    else:
+        effective_tags = list(route_pre_tags)
+
+    rs_map = {rs.get("tag"): rs.get("path") for rs in c.get("route", {}).get("rule_set", []) if rs.get("tag")}
+    sb_bin = shutil.which("sing-box") or "/usr/local/bin/sing-box"
+    doms, suffs = set(), set()
+    missing = []
+    if not os.path.isfile(sb_bin):
+        print("MANAGED_NO_SING_BOX"); sys.exit(1)
+    with tempfile.TemporaryDirectory(prefix="node-exempt-chk-") as td:
+        for tag in effective_tags:
+            srs_path = rs_map.get(tag)
+            if not srs_path or not os.path.isfile(srs_path):
+                continue
+            out_json = os.path.join(td, f"{tag}.json")
+            p = subprocess.run([sb_bin, "rule-set", "decompile", srs_path, "-o", out_json], capture_output=True, text=True)
+            if p.returncode != 0:
+                continue
+            doc = json.load(open(out_json))
+            for rr in doc.get("rules", []):
+                for k, target in (("domain", doms), ("domain_suffix", suffs)):
+                    v = rr.get(k, [])
+                    target.update([v] if isinstance(v, str) else v)
+    required = list(canonical.get("domain", [])) + list(canonical.get("domain_suffix", []))
+    for req in required:
+        ok = req in doms or req in suffs or any(req.endswith("." + s) for s in suffs)
+        if not ok:
+            missing.append(req)
+    if mode == "rollback":
+        print("MANAGED_REQUIRES_RESIP_SOP:rollback_unsupported_on_managed_host")
+        sys.exit(0)
+    if not missing:
+        print("PRESENT_OK_PREALLOW_SRS" if mode == "verify" else "MANAGED_OK_PREALLOW_SRS")
+        sys.exit(0)
+    prefix = "ABSENT_PREALLOW_SRS" if mode == "verify" else "MANAGED_REQUIRES_RESIP_SOP"
+    print(f"{prefix}:" + ",".join(missing))
+    sys.exit(0)
 
 # 含 socks-in (如 sub2api 内部入站) 的节点：仅对常规代理入站放行，防止 socks-in 绕过 post-resolve SSRF 防护
 inbound_tags = [ib.get("tag") for ib in c.get("inbounds", []) if ib.get("tag")]
@@ -160,7 +229,9 @@ def main():
             else:
                 print(f"{host:16s} {state}")
                 # NO_GEOSITE = 该机没有 geosite-cn reject，不需要本规则，非故障
-                if state.split()[0] in ("NO_OUTPUT", "ABSENT", "PRESENT_WRONG_POSITION", "PRESENT_DRIFT"):
+                head = state.split()[0].split(":")[0]
+                if head in ("NO_OUTPUT", "ABSENT", "PRESENT_WRONG_POSITION", "PRESENT_DRIFT",
+                            "ABSENT_PREALLOW_SRS", "MANAGED_REQUIRES_RESIP_SOP", "MANAGED_NO_SING_BOX"):
                     rc = 1
         except Exception as e:
             print(f"{host:16s} ERROR {type(e).__name__}: {e}")

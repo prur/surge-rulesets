@@ -8,7 +8,7 @@ Generated Surge rule sets (data files; do not hand-edit).
   这些域客户端必须能自由走代理，靠镜像"强制直连"会让网页应用或下载落到国内单点 CDN 边缘而报错/限速断流。
 - `node-exempt.json` — 节点侧 sing-box route 的放行规则体（`domain_suffix: gstatic.com, googleapis.com, dl.google.com`
   → `outbound: direct`），插在 `geosite-cn` reject 之前，避免节点把客户端送来代理的 Google 域秒拒；含 `socks-in` 的节点自动限定仅对常规代理入站生效，保持 `socks-in` 的 post-resolve SSRF 防护。
-- `apply-node-exempt.py` — 把上面那条节点规则**幂等**铺到整支机队（含常规 VPS 与 GCP 四区节点；`--verify` / `--apply` / `--rollback`）。
+- `apply-node-exempt.py` — 把上面那条节点规则**幂等**铺到整支机队（含常规 VPS 与 GCP 四区节点；`--verify` / `--apply` / `--rollback`），并对 `resip-carpool-ops` 托管节点（如 `aaitr-jp`）通过反编译离线 `pre-allow-*.srs` 校验 `dns.rules` 与 `route.rules` 双侧覆盖且禁止裸写 `config.json`。
 
 ## 顺序（重要）
 
