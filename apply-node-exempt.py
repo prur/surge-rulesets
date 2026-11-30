@@ -18,8 +18,10 @@ www.gstatic.com / ssl.gstatic.com / g0-g3.gstatic.com / *.googleapis.com 等 Goo
   内容不同 -> 原位规范化（不会叠加第二条）；位置不对 -> 移到 geosite-cn 之前。
 顺序要求：先用本脚本铺节点，再 gen-mirror.py --push 收紧镜像（见 mirror-exempt.list 注释）。
 """
+import base64
 import json
 import os
+import shlex
 import subprocess
 import sys
 
@@ -43,9 +45,9 @@ DEFAULT_HOSTS = [
 ]
 
 REMOTE = r'''
-import json, os, shutil, subprocess, sys, tempfile, time
-mode, cfg, rule_json = sys.argv[1], sys.argv[2], sys.argv[3]
-canonical = json.loads(rule_json)
+import base64, json, os, shutil, subprocess, sys, tempfile, time
+mode, cfg, rule_b64 = sys.argv[1], sys.argv[2], sys.argv[3]
+canonical = json.loads(base64.b64decode(rule_b64).decode("utf-8"))
 try:
     c = json.load(open(cfg))
 except FileNotFoundError:
@@ -59,7 +61,7 @@ def rs_list(v):
 
 def find_logical_geosite(rule_list):
     for i, r in enumerate(rule_list):
-        if r.get("type") == "logical" and r.get("mode") == "and" and r.get("action") == "reject":
+        if r.get("type") == "logical" and r.get("mode", "and") == "and" and r.get("action") == "reject":
             subs = r.get("rules", [])
             has_cn = any("geosite-cn" in rs_list(sr.get("rule_set")) and not sr.get("invert") for sr in subs)
             if has_cn:
@@ -106,9 +108,12 @@ if geosite_idx is None and logical_idx is not None:
                 for k, target in (("domain", doms), ("domain_suffix", suffs)):
                     v = rr.get(k, [])
                     target.update([v] if isinstance(v, str) else v)
-    required = list(canonical.get("domain", [])) + list(canonical.get("domain_suffix", []))
-    for req in required:
+    for req in canonical.get("domain", []):
         ok = req in doms or req in suffs or any(req.endswith("." + s) for s in suffs)
+        if not ok:
+            missing.append(req)
+    for req in canonical.get("domain_suffix", []):
+        ok = req in suffs or any(req.endswith("." + s) for s in suffs)
         if not ok:
             missing.append(req)
     if mode == "rollback":
@@ -204,11 +209,16 @@ def main():
 
     canonical = json.load(open(EXEMPT, encoding="utf-8"))["rule"]
     rule_json = json.dumps(canonical, separators=(",", ":"), sort_keys=True)
+    rule_b64 = base64.b64encode(rule_json.encode("utf-8")).decode("ascii")
     sudo_prefix = 'SUDO=$([ "$(id -u)" -eq 0 ] && echo "" || echo "sudo -n");'
     rc = 0
     for host in hosts:
         try:
-            run = sh(host, f"{sudo_prefix} $SUDO python3 - {mode} {CONFIG} '{rule_json}'", input_text=REMOTE)
+            remote_cmd = (
+                f"{sudo_prefix} $SUDO python3 - "
+                f"{shlex.quote(mode)} {shlex.quote(CONFIG)} {shlex.quote(rule_b64)}"
+            )
+            run = sh(host, remote_cmd, input_text=REMOTE)
             if run.returncode != 0 and not run.stdout.strip():
                 print(f"{host:16s} SSH_FAIL {run.stderr.strip()[:80]}")
                 rc = 1
